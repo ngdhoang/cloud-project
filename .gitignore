@@ -1,0 +1,13 @@
+# IDE
+.idea/
+*.iml
+
+# Repo rieng, push o remote cua tung repo
+/cockpit-server/
+/cockpit-web/
+/provider-ragent/
+
+# Bi mat
+.env
+*.pem
+*.key

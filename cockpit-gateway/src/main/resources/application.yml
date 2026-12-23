@@ -1,0 +1,86 @@
+server:
+  port: ${GATEWAY_PORT:18081}
+
+spring:
+  application:
+    name: cockpit-gateway
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:56379}
+      repositories:
+        enabled: false
+  cloud:
+    gateway:
+      server:
+        webflux:
+          # Chỉ phục vụ API agent. Đường dẫn khác -> 404 (web và /images vẫn đi qua Caddy / tailscale serve).
+          routes:
+            # Đăng ký lần đầu + đổi access token lấy JWT: server tự kiểm tra token, giới hạn theo IP
+            - id: agent-public
+              uri: ${SERVER_URL:http://127.0.0.1:18080}
+              predicates:
+                - Path=/api/v1/agent/register,/api/v1/agent/session
+                - Method=POST
+              filters:
+                - name: RequestSize
+                  args:
+                    maxSize: 64KB
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@clientAddressKeyResolver}"
+                    redis-rate-limiter.replenishRate: 1
+                    redis-rate-limiter.burstCapacity: 10
+                    redis-rate-limiter.requestedTokens: 1
+              metadata:
+                connect-timeout: 5000
+                response-timeout: 30000
+
+            # Các API còn lại: bắt buộc JWT agent (AgentAuthFilter), giới hạn theo từng agent.
+            # Agent bình thường gọi ~1-2 request/giây (claim 1s/lần khi không có WebSocket, heartbeat 10s/lần).
+            - id: agent-api
+              uri: ${SERVER_URL:http://127.0.0.1:18080}
+              predicates:
+                - Path=/api/v1/agent/heartbeat,/api/v1/agent/inventory,/api/v1/agent/commands/**,/api/v1/agent/vms/*/ssh-access
+                - Method=POST
+              filters:
+                - name: RequestSize
+                  args:
+                    maxSize: 2MB
+                - name: RequestRateLimiter
+                  args:
+                    key-resolver: "#{@agentKeyResolver}"
+                    redis-rate-limiter.replenishRate: 10
+                    redis-rate-limiter.burstCapacity: 30
+                    redis-rate-limiter.requestedTokens: 1
+              metadata:
+                connect-timeout: 5000
+                response-timeout: 15000
+
+gateway:
+  # Khóa chung với server (cockpit.gateway.secret). Bắt buộc.
+  secret: ${GATEWAY_SECRET:}
+  # Khóa HMAC base64 kiểm tra JWT agent, PHẢI giống AGENT_SESSION_KEY của server.
+  session-key: ${AGENT_SESSION_KEY:ZGV2LW9ubHktYWdlbnQtc2Vzc2lvbi1rZXktY2hhbmdlLW1lLWNsb3VkLWNvY2twaXQ=}
+  notify-channel: cockpit:agent:commands
+  # Số proxy đứng trước gateway: dev = 1 (tailscale serve), bản đóng gói = 2 (tailscale serve + Caddy)
+  trusted-proxies: ${GATEWAY_TRUSTED_PROXIES:1}
+  ping-interval: 25s
+  clock-skew: 30s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway
+  endpoint:
+    gateway:
+      access: read-only
+  health:
+    redis:
+      # Redis lỗi: rate limit tự cho qua, agent vẫn tự claim -> gateway vẫn phục vụ được
+      enabled: false
+
+logging:
+  level:
+    reactor.netty.http.server.AccessLog: INFO
